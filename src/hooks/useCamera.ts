@@ -22,6 +22,7 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
   const requestIdRef = useRef(0);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState<string>(deviceId);
+  const [restartTrigger, setRestartTrigger] = useState(0);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isAutoplayBlocked, setIsAutoplayBlocked] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,10 +39,11 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     if (deviceId !== activeDeviceIdRef.current) {
       activeDeviceIdRef.current = deviceId;
       setActiveDeviceId(deviceId);
+      setRestartTrigger((n) => n + 1);
     }
   }, [deviceId]);
 
-  // Enumerate cameras
+  // Enumerate cameras without restarting an already-running stream
   const refreshDevices = useCallback(async (allowAutoSelect = false) => {
     try {
       if (!navigator.mediaDevices?.enumerateDevices) {
@@ -78,6 +80,8 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     }
     if (videoRef.current) {
       videoRef.current.onloadedmetadata = null;
+      videoRef.current.onloadeddata = null;
+      videoRef.current.oncanplay = null;
       videoRef.current.onplaying = null;
       videoRef.current.srcObject = null;
     }
@@ -95,7 +99,7 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     video.setAttribute('muted', 'true');
     video.setAttribute('autoplay', 'true');
 
-    const handlePlaySuccess = () => {
+    const markStreaming = () => {
       if (streamRef.current !== stream) return;
       setIsStreaming(true);
       setIsAutoplayBlocked(false);
@@ -114,20 +118,28 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
 
     const attemptPlay = () => {
       if (streamRef.current !== stream || !videoRef.current) return;
-      videoRef.current.play().then(handlePlaySuccess).catch(handlePlayError);
+      videoRef.current.play().then(markStreaming).catch(handlePlayError);
     };
 
-    video.onplaying = () => {
-      if (streamRef.current !== stream) return;
-      setIsStreaming(true);
-      setIsAutoplayBlocked(false);
+    video.onplaying = markStreaming;
+    video.onloadeddata = () => {
+      if (videoRef.current && !videoRef.current.paused && videoRef.current.readyState >= 2) {
+        markStreaming();
+      }
+    };
+    video.oncanplay = () => {
+      if (videoRef.current && !videoRef.current.paused && videoRef.current.readyState >= 2) {
+        markStreaming();
+      }
     };
 
     if (video.srcObject !== stream) {
       video.srcObject = stream;
     }
 
-    if (video.readyState >= 1) {
+    if (video.readyState >= 2 && !video.paused) {
+      markStreaming();
+    } else if (video.readyState >= 1) {
       video.onloadedmetadata = null;
       attemptPlay();
     } else {
@@ -145,7 +157,11 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     setIsAutoplayBlocked(false);
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      setError('Camera API is not supported on this browser or platform');
+      setError(
+        !window.isSecureContext
+          ? 'Camera requires HTTPS or localhost. Open the app over https:// or http://localhost.'
+          : 'Camera API is not supported on this browser or platform.'
+      );
       return;
     }
 
@@ -210,7 +226,7 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
       requestIdRef.current += 1;
       stopStream();
     };
-  }, [activeDeviceId, resolution, startStream, stopStream]);
+  }, [restartTrigger, resolution, startStream, stopStream]);
 
   useEffect(() => {
     const handleDeviceChange = () => {
@@ -223,9 +239,11 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
   }, [refreshDevices]);
 
   const switchDevice = useCallback((newDeviceId: string) => {
+    if (newDeviceId === activeDeviceIdRef.current) return;
     activeDeviceIdRef.current = newDeviceId;
     setActiveDeviceId(newDeviceId);
     onDeviceSelectRef.current?.(newDeviceId);
+    setRestartTrigger((n) => n + 1);
   }, []);
 
   const resumePlayback = useCallback(() => {

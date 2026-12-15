@@ -109,3 +109,136 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and NDK
+        run: |
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable for Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Initialize Tauri Android project
+        run: npx tauri android init --ci
+
+      - name: Enable Android camera permissions and WebView access
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import glob
+
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          perms = (
+              '    <uses-permission android:name="android.permission.CAMERA" />\n'
+              '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n'
+          )
+          if "android.permission.CAMERA" not in text:
+              text = text.replace("<application", perms + "    <application", 1)
+              manifest.write_text(text, encoding="utf-8")
+
+          kt_files = glob.glob("src-tauri/gen/android/app/src/main/java/**/MainActivity.kt", recursive=True)
+          if not kt_files:
+              raise SystemExit("MainActivity.kt not found")
+          kt_path = Path(kt_files[0])
+          kt = kt_path.read_text(encoding="utf-8")
+          pkg_line = next(line for line in kt.splitlines() if line.startswith("package "))
+          new_kt = f"""{pkg_line}
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.webkit.PermissionRequest
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : TauriActivity() {{
+            override fun onCreate(savedInstanceState: Bundle?) {{
+              super.onCreate(savedInstanceState)
+              if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {{
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 1001)
+              }}
+            }}
+
+            override fun onWebViewCreate(webView: WebView) {{
+              super.onWebViewCreate(webView)
+              webView.settings.mediaPlaybackRequiresUserGesture = false
+              val originalClient = webView.webChromeClient
+              webView.webChromeClient = object : WebChromeClient() {{
+                override fun onPermissionRequest(request: PermissionRequest) {{
+                  runOnUiThread {{
+                    if (request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {{
+                      request.grant(request.resources)
+                    }} else {{
+                      originalClient?.onPermissionRequest(request) ?: request.deny()
+                    }}
+                  }}
+                }}
+
+                override fun onShowFileChooser(
+                  webView: WebView?,
+                  filePathCallback: ValueCallback<Array<Uri>>?,
+                  fileChooserParams: FileChooserParams?
+                ): Boolean {{
+                  return originalClient?.onShowFileChooser(webView, filePathCallback, fileChooserParams)
+                    ?: super.onShowFileChooser(webView, filePathCallback, fileChooserParams)
+                }}
+              }}
+            }}
+          }}
+          """
+          kt_path.write_text(new_kt, encoding="utf-8")
+          PY
+
+      - name: Build Android APK
+        run: |
+          npx tauri android build --apk --debug --target aarch64
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Found APK: $APK"
+          cp "$APK" rysys-photobooth-android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rysys-photobooth-android-apk
+          path: rysys-photobooth-android.apk
+
+      - name: Upload Android APK to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: rysys-photobooth-android.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
