@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useSettings, getCustomFrameFor } from '../context/SettingsContext';
 import { FilterName, FramePreset, Mode, MODE_LAYOUTS, PageSize, Resolution, ThemeMode } from '../types';
 
@@ -25,6 +25,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [frameManagerLayout, setFrameManagerLayout] = useState<string>(
     settings.capture.modeLayouts[settings.capture.defaultMode] || 'standard'
   );
+
+  useEffect(() => {
+    if (isOpen) {
+      const m = settings.capture.defaultMode;
+      setFrameManagerMode(m);
+      setFrameManagerLayout(settings.capture.modeLayouts[m] || MODE_LAYOUTS[m]?.[0]?.id || 'standard');
+    }
+  }, [isOpen, settings.capture.defaultMode, settings.capture.modeLayouts]);
 
   if (!isOpen) return null;
 

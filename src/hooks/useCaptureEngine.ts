@@ -1,6 +1,8 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { Mode, Settings, CapturedResult } from '../types';
 import { captureVideoFrame, compositeFinalImage } from '../utils/canvasComposite';
+import { CSS_FILTERS } from '../utils/filters';
+import { drawFrame } from '../utils/frames';
 import { canvasToBlob } from '../utils/exportPng';
 import { createGifFromFrames } from '../utils/exportGif';
 import { printCanvas } from '../utils/printJob';
@@ -20,6 +22,17 @@ export const useCaptureEngine = ({ settings, onResultReady }: UseCaptureEnginePr
 
   const abortRef = useRef(false);
   const timedIntervalRef = useRef<number | null>(null);
+  const timedBusyRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current = true;
+      if (timedIntervalRef.current) {
+        clearInterval(timedIntervalRef.current);
+        timedIntervalRef.current = null;
+      }
+    };
+  }, []);
 
   const triggerFlash = () => {
     setFlash(true);
@@ -83,14 +96,42 @@ export const useCaptureEngine = ({ settings, onResultReady }: UseCaptureEnginePr
           const intervalMs = Math.round(1000 / fps);
 
           setTotalFrames(frameCount);
-          const gifFrames: HTMLCanvasElement[] = [];
+          const rawFrames: HTMLCanvasElement[] = [];
 
           for (let i = 0; i < frameCount; i++) {
             if (abortRef.current) return;
             setCurrentFrameIndex(i + 1);
             const frame = captureVideoFrame(video, isMirrored);
-            gifFrames.push(frame);
+            rawFrames.push(frame);
             await new Promise((res) => setTimeout(res, intervalMs));
+          }
+
+          let filterStr = CSS_FILTERS[settings.capture.filter] || 'none';
+          if (settings.print.colorMode === 'grayscale' && !filterStr.includes('grayscale')) {
+            filterStr = filterStr === 'none' ? 'grayscale(100%)' : `${filterStr} grayscale(100%)`;
+          }
+
+          const gifFrames: HTMLCanvasElement[] = [];
+          const hasFilter = filterStr !== 'none';
+          const hasFrameOverlay = Boolean(customFrameUrl) || settings.capture.framePreset !== 'none';
+
+          if (hasFilter || hasFrameOverlay) {
+            for (const raw of rawFrames) {
+              const processed = document.createElement('canvas');
+              processed.width = raw.width;
+              processed.height = raw.height;
+              const pCtx = processed.getContext('2d')!;
+              pCtx.save();
+              pCtx.filter = filterStr;
+              pCtx.drawImage(raw, 0, 0);
+              pCtx.restore();
+              if (hasFrameOverlay) {
+                await drawFrame(pCtx, raw.width, raw.height, settings.capture.framePreset, customFrameUrl);
+              }
+              gifFrames.push(processed);
+            }
+          } else {
+            gifFrames.push(...rawFrames);
           }
 
           const gifBlob = createGifFromFrames(gifFrames, {
@@ -117,32 +158,46 @@ export const useCaptureEngine = ({ settings, onResultReady }: UseCaptureEnginePr
           if (!ok) return;
 
           const takeTimedShot = async () => {
-            if (abortRef.current) return;
-            triggerFlash();
-            const frame = captureVideoFrame(video, isMirrored);
-            const comp = await compositeFinalImage([frame], 'single', {
-              filter: settings.capture.filter,
-              framePreset: settings.capture.framePreset,
-              customFrameUrl,
-              watermark: settings.output.watermark,
-              watermarkPosition: settings.output.watermarkPosition,
-              layout,
-              colorMode: settings.print.colorMode,
-              mirrored: isMirrored,
-            });
-            const blob = await canvasToBlob(comp, settings.output.pngQuality);
-            onResultReady({
-              type: 'image',
-              dataUrl: comp.toDataURL('image/png'),
-              blob,
-              frames: [frame.toDataURL('image/jpeg', 0.7)],
-              mode,
-              layout,
-              timestamp: Date.now(),
-            });
+            if (abortRef.current || timedBusyRef.current) return;
+            timedBusyRef.current = true;
+            try {
+              triggerFlash();
+              const frame = captureVideoFrame(video, isMirrored);
+              const comp = await compositeFinalImage([frame], 'single', {
+                filter: settings.capture.filter,
+                framePreset: settings.capture.framePreset,
+                customFrameUrl,
+                watermark: settings.output.watermark,
+                watermarkPosition: settings.output.watermarkPosition,
+                layout,
+                colorMode: settings.print.colorMode,
+                mirrored: isMirrored,
+              });
+              if (abortRef.current) return;
+              const blob = await canvasToBlob(comp, settings.output.pngQuality);
+              onResultReady({
+                type: 'image',
+                dataUrl: comp.toDataURL('image/png'),
+                blob,
+                frames: [frame.toDataURL('image/jpeg', 0.7)],
+                mode,
+                layout,
+                timestamp: Date.now(),
+              });
+              if (settings.print.autoPrint) {
+                await printCanvas(comp, {
+                  paperSize: settings.print.paperSize,
+                  colorMode: settings.print.colorMode,
+                  copies: settings.print.copies,
+                });
+              }
+            } finally {
+              timedBusyRef.current = false;
+            }
           };
 
           await takeTimedShot();
+          if (abortRef.current) return;
           timedIntervalRef.current = window.setInterval(
             takeTimedShot,
             settings.capture.timedInterval * 1000

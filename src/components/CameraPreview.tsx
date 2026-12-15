@@ -147,7 +147,10 @@ export const CameraPreview: React.FC<CameraPreviewProps> = ({
             zIndex: 30,
             cursor: 'pointer',
           }}
-          onClick={onResumePlayback}
+          onClick={(e) => {
+            e.stopPropagation();
+            onResumePlayback();
+          }}
         >
           <div style={{ fontSize: '3rem' }}>▶️</div>
           <div style={{ fontSize: '1.1rem', fontWeight: 600, color: '#ffffff' }}>

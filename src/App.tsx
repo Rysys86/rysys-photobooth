@@ -17,6 +17,13 @@ const AppContent: React.FC = () => {
   const activeLayout = settings.capture.modeLayouts[activeMode] || MODE_LAYOUTS[activeMode]?.[0]?.id || 'standard';
   const hasCustomFrame = Boolean(getCustomFrameFor(settings.capture, activeMode, activeLayout));
 
+  const handleDeviceSelect = useCallback((id: string) => {
+    updateSettings((prev) => ({
+      ...prev,
+      camera: prev.camera.deviceId === id ? prev.camera : { ...prev.camera, deviceId: id },
+    }));
+  }, [updateSettings]);
+
   const {
     videoRef,
     devices,
@@ -31,13 +38,30 @@ const AppContent: React.FC = () => {
     deviceId: settings.camera.deviceId,
     resolution: settings.camera.resolution,
     mirrored: settings.camera.mirrored,
-    onDeviceSelect: (id) => {
-      updateSettings((prev) => ({
-        ...prev,
-        camera: { ...prev.camera, deviceId: id },
-      }));
-    },
+    onDeviceSelect: handleDeviceSelect,
   });
+
+  const handleCloseResult = useCallback(() => {
+    setCapturedResult((prev) => {
+      if (prev?.type === 'gif' && prev.dataUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(prev.dataUrl);
+      }
+      return null;
+    });
+  }, []);
+
+  const handleResultReady = useCallback((result: CapturedResult) => {
+    if (settings.appearance.showPreview) {
+      setCapturedResult((prev) => {
+        if (prev?.type === 'gif' && prev.dataUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(prev.dataUrl);
+        }
+        return result;
+      });
+    } else if (result.type === 'gif' && result.dataUrl?.startsWith('blob:')) {
+      URL.revokeObjectURL(result.dataUrl);
+    }
+  }, [settings.appearance.showPreview]);
 
   const {
     isCapturing,
@@ -49,11 +73,7 @@ const AppContent: React.FC = () => {
     cancelCapture,
   } = useCaptureEngine({
     settings,
-    onResultReady: (result) => {
-      if (settings.appearance.showPreview) {
-        setCapturedResult(result);
-      }
-    },
+    onResultReady: handleResultReady,
   });
 
   const handleShutter = useCallback(() => {
@@ -61,10 +81,11 @@ const AppContent: React.FC = () => {
       cancelCapture();
       return;
     }
-    if (videoRef.current) {
-      startCapture(videoRef.current);
+    if (!isStreaming || !videoRef.current || videoRef.current.videoWidth === 0) {
+      return;
     }
-  }, [isCapturing, cancelCapture, startCapture, videoRef]);
+    startCapture(videoRef.current);
+  }, [isCapturing, isStreaming, cancelCapture, startCapture, videoRef]);
 
   const handleSwitchToNextCamera = () => {
     if (devices.length <= 1) return;
@@ -105,9 +126,9 @@ const AppContent: React.FC = () => {
         handleShutter();
       } else if (e.key === 'Escape') {
         if (isCapturing) cancelCapture();
-        else if (capturedResult) setCapturedResult(null);
+        else if (capturedResult) handleCloseResult();
         else if (isSettingsOpen) setIsSettingsOpen(false);
-      } else if (e.key.toLowerCase() === 's') {
+      } else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         setIsSettingsOpen((prev) => !prev);
       } else if (['1', '2', '3', '4', '5', '6', '7', '8'].includes(e.key)) {
         const modes: Mode[] = ['single', 'strip4', 'booth', 'grid2x2', 'grid3x3', 'burst', 'gif', 'timed'];
@@ -118,7 +139,7 @@ const AppContent: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isCapturing, capturedResult, isSettingsOpen, handleShutter, cancelCapture, handleSelectMode]);
+  }, [isCapturing, capturedResult, isSettingsOpen, handleShutter, cancelCapture, handleSelectMode, handleCloseResult]);
 
   return (
     <>
@@ -183,8 +204,10 @@ const AppContent: React.FC = () => {
           <button
             className={`shutter-btn ${isCapturing ? 'capturing' : ''}`}
             onClick={handleShutter}
+            disabled={!isStreaming && !isCapturing}
             title={isCapturing ? 'Stop / Cancel' : 'Capture (Space)'}
             aria-label="Capture photo"
+            style={!isStreaming && !isCapturing ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
           >
             <div className="shutter-btn-inner" />
           </button>
@@ -201,7 +224,7 @@ const AppContent: React.FC = () => {
 
       <OutputModal
         result={capturedResult}
-        onClose={() => setCapturedResult(null)}
+        onClose={handleCloseResult}
       />
     </>
   );

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { CapturedResult } from '../types';
 import { useSettings } from '../context/SettingsContext';
-import { exportPng } from '../utils/exportPng';
+import { exportPng, downloadBlob } from '../utils/exportPng';
 import { exportPdf } from '../utils/exportPdf';
 import { printCanvas } from '../utils/printJob';
 
@@ -60,12 +60,7 @@ export const OutputModal: React.FC<OutputModalProps> = ({ result, onClose }) => 
 
   const handleDownloadGif = () => {
     if (!result.blob) return;
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(result.blob);
-    a.download = `rysys-animation-${Date.now()}.gif`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    downloadBlob(result.blob, `rysys-animation-${Date.now()}.gif`);
   };
 
   const handlePrint = async () => {

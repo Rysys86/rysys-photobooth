@@ -17,14 +17,32 @@ const RES_MAP: Record<Resolution, { width: number; height: number }> = {
 export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraProps) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const onDeviceSelectRef = useRef(onDeviceSelect);
+  const activeDeviceIdRef = useRef<string>(deviceId);
+  const requestIdRef = useRef(0);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState<string>(deviceId);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isAutoplayBlocked, setIsAutoplayBlocked] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    onDeviceSelectRef.current = onDeviceSelect;
+  }, [onDeviceSelect]);
+
+  useEffect(() => {
+    activeDeviceIdRef.current = activeDeviceId;
+  }, [activeDeviceId]);
+
+  useEffect(() => {
+    if (deviceId !== activeDeviceIdRef.current) {
+      activeDeviceIdRef.current = deviceId;
+      setActiveDeviceId(deviceId);
+    }
+  }, [deviceId]);
+
   // Enumerate cameras
-  const refreshDevices = useCallback(async () => {
+  const refreshDevices = useCallback(async (allowAutoSelect = false) => {
     try {
       if (!navigator.mediaDevices?.enumerateDevices) {
         return;
@@ -32,15 +50,26 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
       const allDevices = await navigator.mediaDevices.enumerateDevices();
       const videoDevs = allDevices.filter((d) => d.kind === 'videoinput');
       setDevices(videoDevs);
-      if (videoDevs.length > 0 && !activeDeviceId) {
-        const firstId = videoDevs[0].deviceId;
-        setActiveDeviceId(firstId);
-        onDeviceSelect?.(firstId);
+
+      const currentId = activeDeviceIdRef.current;
+      const hasCurrent = videoDevs.some((d) => d.deviceId === currentId);
+
+      if (videoDevs.length > 0 && (!currentId || !hasCurrent)) {
+        const trackDeviceId = streamRef.current?.getVideoTracks()[0]?.getSettings?.().deviceId;
+        const nextId = (trackDeviceId && videoDevs.some((d) => d.deviceId === trackDeviceId))
+          ? trackDeviceId
+          : videoDevs[0].deviceId;
+
+        if (allowAutoSelect || !hasCurrent) {
+          activeDeviceIdRef.current = nextId;
+          setActiveDeviceId(nextId);
+          onDeviceSelectRef.current?.(nextId);
+        }
       }
     } catch (err: unknown) {
       console.warn('Failed to enumerate devices:', err);
     }
-  }, [activeDeviceId, onDeviceSelect]);
+  }, []);
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -48,19 +77,16 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
       streamRef.current = null;
     }
     if (videoRef.current) {
+      videoRef.current.onloadedmetadata = null;
+      videoRef.current.onplaying = null;
       videoRef.current.srcObject = null;
     }
     setIsStreaming(false);
   }, []);
 
-  const attachStreamToVideo = useCallback(() => {
+  const attachStreamToVideo = useCallback((stream: MediaStream) => {
     const video = videoRef.current;
-    const stream = streamRef.current;
-    if (!video || !stream) return;
-
-    if (video.srcObject !== stream) {
-      video.srcObject = stream;
-    }
+    if (!video) return;
 
     video.muted = true;
     video.playsInline = true;
@@ -70,29 +96,50 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     video.setAttribute('autoplay', 'true');
 
     const handlePlaySuccess = () => {
+      if (streamRef.current !== stream) return;
       setIsStreaming(true);
       setIsAutoplayBlocked(false);
     };
 
     const handlePlayError = (err: unknown) => {
+      if (streamRef.current !== stream) return;
+      const domErr = err as { name?: string };
+      if (domErr?.name === 'AbortError') {
+        return;
+      }
       console.warn('Camera video play error:', err);
       // Browser blocked autoplay without user gesture
       setIsAutoplayBlocked(true);
     };
 
-    video.onloadedmetadata = () => {
-      video.play().then(handlePlaySuccess).catch(handlePlayError);
+    const attemptPlay = () => {
+      if (streamRef.current !== stream || !videoRef.current) return;
+      videoRef.current.play().then(handlePlaySuccess).catch(handlePlayError);
     };
 
     video.onplaying = () => {
+      if (streamRef.current !== stream) return;
       setIsStreaming(true);
       setIsAutoplayBlocked(false);
     };
 
-    video.play().then(handlePlaySuccess).catch(handlePlayError);
+    if (video.srcObject !== stream) {
+      video.srcObject = stream;
+    }
+
+    if (video.readyState >= 1) {
+      video.onloadedmetadata = null;
+      attemptPlay();
+    } else {
+      video.onloadedmetadata = () => {
+        video.onloadedmetadata = null;
+        attemptPlay();
+      };
+    }
   }, []);
 
   const startStream = useCallback(async () => {
+    const currentRequestId = ++requestIdRef.current;
     stopStream();
     setError(null);
     setIsAutoplayBlocked(false);
@@ -103,12 +150,13 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     }
 
     const { width, height } = RES_MAP[resolution] || RES_MAP['720p'];
+    const targetDeviceId = activeDeviceIdRef.current;
 
     // Flexible constraints with ideal values to prevent OverconstrainedError
     const primaryConstraints: MediaStreamConstraints = {
       audio: false,
       video: {
-        ...(activeDeviceId ? { deviceId: { ideal: activeDeviceId } } : { facingMode: 'user' }),
+        ...(targetDeviceId ? { deviceId: { ideal: targetDeviceId } } : { facingMode: 'user' }),
         width: { ideal: width },
         height: { ideal: height },
       },
@@ -119,14 +167,15 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     try {
       stream = await navigator.mediaDevices.getUserMedia(primaryConstraints);
     } catch (primaryErr: unknown) {
-      console.warn('High-res constraints failed, falling back to basic camera:', primaryErr);
+      console.warn('Primary constraints failed, falling back to basic camera:', primaryErr);
       try {
-        // Fallback to basic unconstrained camera request
+        // Fallback to basic unconstrained camera request (drop stale deviceId)
         stream = await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: activeDeviceId ? { deviceId: { ideal: activeDeviceId } } : true,
+          video: true,
         });
       } catch (fallbackErr: unknown) {
+        if (currentRequestId !== requestIdRef.current) return;
         const e = fallbackErr as Error;
         console.error('All camera attempts failed:', e);
         setError(
@@ -134,37 +183,38 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
             ? 'Camera permission denied. Please allow camera access in browser / OS settings.'
             : e.name === 'NotFoundError' || e.name === 'DevicesNotFoundError'
               ? 'No camera found on this device.'
-              : `Camera error: ${e.message || 'Unable to start camera feed'}`
+              : e.name === 'NotReadableError' || e.name === 'TrackStartError'
+                ? 'Camera is already in use by another app or failed to start.'
+                : `Camera error: ${e.message || 'Unable to start camera feed'}`
         );
         setIsStreaming(false);
         return;
       }
     }
 
+    if (currentRequestId !== requestIdRef.current) {
+      stream?.getTracks().forEach((track) => track.stop());
+      return;
+    }
+
     if (stream) {
       streamRef.current = stream;
-      attachStreamToVideo();
-      await refreshDevices();
+      attachStreamToVideo(stream);
+      await refreshDevices(true);
     }
-  }, [activeDeviceId, resolution, refreshDevices, stopStream, attachStreamToVideo]);
-
-  // Keep video element attached to stream whenever ref changes or re-renders
-  useEffect(() => {
-    if (videoRef.current && streamRef.current && videoRef.current.srcObject !== streamRef.current) {
-      attachStreamToVideo();
-    }
-  });
+  }, [resolution, refreshDevices, stopStream, attachStreamToVideo]);
 
   useEffect(() => {
     startStream();
     return () => {
+      requestIdRef.current += 1;
       stopStream();
     };
-  }, [startStream, stopStream]);
+  }, [activeDeviceId, resolution, startStream, stopStream]);
 
   useEffect(() => {
     const handleDeviceChange = () => {
-      refreshDevices();
+      refreshDevices(false);
     };
     navigator.mediaDevices?.addEventListener('devicechange', handleDeviceChange);
     return () => {
@@ -172,13 +222,11 @@ export const useCamera = ({ deviceId, resolution, onDeviceSelect }: UseCameraPro
     };
   }, [refreshDevices]);
 
-  const switchDevice = useCallback(
-    (newDeviceId: string) => {
-      setActiveDeviceId(newDeviceId);
-      onDeviceSelect?.(newDeviceId);
-    },
-    [onDeviceSelect]
-  );
+  const switchDevice = useCallback((newDeviceId: string) => {
+    activeDeviceIdRef.current = newDeviceId;
+    setActiveDeviceId(newDeviceId);
+    onDeviceSelectRef.current?.(newDeviceId);
+  }, []);
 
   const resumePlayback = useCallback(() => {
     if (videoRef.current) {

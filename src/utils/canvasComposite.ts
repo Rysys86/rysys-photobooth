@@ -74,6 +74,32 @@ const drawWatermark = (
   ctx.restore();
 };
 
+const drawImageCover = (
+  ctx: CanvasRenderingContext2D,
+  img: HTMLCanvasElement,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number
+) => {
+  const srcRatio = img.width / img.height;
+  const dstRatio = dw / dh;
+  let sx = 0;
+  let sy = 0;
+  let sw = img.width;
+  let sh = img.height;
+
+  if (srcRatio > dstRatio) {
+    sw = img.height * dstRatio;
+    sx = (img.width - sw) / 2;
+  } else if (srcRatio < dstRatio) {
+    sh = img.width / dstRatio;
+    sy = (img.height - sh) / 2;
+  }
+
+  ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+};
+
 const drawFullOverlay = (
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -378,10 +404,11 @@ export const compositeFinalImage = async (
         ctx.stroke();
       }
 
-      ctx.font = 'bold 20px sans-serif';
+      const fontSize = Math.max(18, Math.round(outW * 0.025));
+      ctx.font = `bold ${fontSize}px sans-serif`;
       ctx.fillStyle = '#334155';
       ctx.textAlign = 'right';
-      ctx.fillText(watermark || 'RYsys Photobooth', outW - padCard * 2, outH - 24);
+      ctx.fillText(watermark || 'RYsys Photobooth', outW - padCard * 2, outH - Math.round(memoH * 0.15));
 
       await drawFullOverlay(ctx, outW, outH, customFrameUrl);
       return outputCanvas;
@@ -447,10 +474,10 @@ export const compositeFinalImage = async (
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, outW, outH);
 
-      // Hero
+      // Hero (cover-crop to preserve aspect ratio)
       ctx.save();
       applyFrameFilter(ctx);
-      ctx.drawImage(frames[0], pad, pad, heroW, heroH);
+      drawImageCover(ctx, frames[0], pad, pad, heroW, heroH);
       ctx.restore();
 
       // 3 side photos
@@ -548,28 +575,83 @@ export const compositeFinalImage = async (
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, outW, outH);
 
-    for (let i = 0; i < 9; i++) {
-      const frame = frames[i] || frames[frames.length - 1];
-      const col = i % 3;
-      const row = Math.floor(i / 3);
-      const x = pad + col * (singleW + pad);
-      const y = pad + row * (singleH + pad);
+    if (layout === 'center-stage') {
+      // Dominant center photo surrounded by 8 smaller border snapshots
+      const sideW = Math.round((outW - pad * 5) / 4);
+      const sideH = Math.round((outH - pad * 5) / 4);
+      const centerW = sideW * 2 + pad;
+      const centerH = sideH * 2 + pad;
+      const borderSlots = [
+        [0, 0], [1, 0], [2, 0], [3, 0],
+        [3, 1], [3, 2],
+        [2, 3], [1, 3],
+      ];
 
       ctx.save();
       applyFrameFilter(ctx);
-      ctx.drawImage(frame, x, y, singleW, singleH);
+      drawImageCover(ctx, frames[0], pad + sideW + pad, pad + sideH + pad, centerW, centerH);
       ctx.restore();
 
-      if (framePreset !== 'none') {
+      for (let i = 0; i < 8; i++) {
+        const frame = frames[i + 1] || frames[frames.length - 1];
+        const [col, row] = borderSlots[i];
+        const x = pad + col * (sideW + pad);
+        const y = pad + row * (sideH + pad);
         ctx.save();
-        ctx.translate(x, y);
-        drawPreset(ctx, singleW, singleH, framePreset);
+        applyFrameFilter(ctx);
+        drawImageCover(ctx, frame, x, y, sideW, sideH);
         ctx.restore();
+      }
+    } else if (layout === 'masonry') {
+      // Staggered alternating row offset
+      const rowOffset = Math.round(singleW * 0.18);
+      outputCanvas.width = outW + rowOffset;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outputCanvas.width, outH);
+
+      for (let i = 0; i < 9; i++) {
+        const frame = frames[i] || frames[frames.length - 1];
+        const col = i % 3;
+        const row = Math.floor(i / 3);
+        const x = pad + col * (singleW + pad) + (row % 2 === 1 ? rowOffset : 0);
+        const y = pad + row * (singleH + pad);
+
+        ctx.save();
+        applyFrameFilter(ctx);
+        ctx.drawImage(frame, x, y, singleW, singleH);
+        ctx.restore();
+
+        if (framePreset !== 'none') {
+          ctx.save();
+          ctx.translate(x, y);
+          drawPreset(ctx, singleW, singleH, framePreset);
+          ctx.restore();
+        }
+      }
+    } else {
+      for (let i = 0; i < 9; i++) {
+        const frame = frames[i] || frames[frames.length - 1];
+        const col = i % 3;
+        const row = Math.floor(i / 3);
+        const x = pad + col * (singleW + pad);
+        const y = pad + row * (singleH + pad);
+
+        ctx.save();
+        applyFrameFilter(ctx);
+        ctx.drawImage(frame, x, y, singleW, singleH);
+        ctx.restore();
+
+        if (framePreset !== 'none') {
+          ctx.save();
+          ctx.translate(x, y);
+          drawPreset(ctx, singleW, singleH, framePreset);
+          ctx.restore();
+        }
       }
     }
 
-    drawWatermark(ctx, outW, outH, watermark, watermarkPosition);
-    await drawFullOverlay(ctx, outW, outH, customFrameUrl);
+    drawWatermark(ctx, outputCanvas.width, outputCanvas.height, watermark, watermarkPosition);
+    await drawFullOverlay(ctx, outputCanvas.width, outputCanvas.height, customFrameUrl);
     return outputCanvas;
   }
 
@@ -577,6 +659,38 @@ export const compositeFinalImage = async (
   if (mode === 'burst') {
     const count = frames.length;
     const pad = Math.round(singleW * 0.02);
+
+    if (layout === 'stack') {
+      const stepX = Math.round(singleW * 0.06);
+      const stepY = Math.round(singleH * 0.04);
+      const outW = singleW + pad * 2 + stepX * (count - 1);
+      const outH = singleH + pad * 2 + stepY * (count - 1);
+      outputCanvas.width = outW;
+      outputCanvas.height = outH;
+
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, outW, outH);
+
+      for (let i = 0; i < count; i++) {
+        const x = pad + i * stepX;
+        const y = pad + (count - 1 - i) * stepY;
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+        ctx.shadowBlur = 16;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(x - 6, y - 6, singleW + 12, singleH + 12);
+        ctx.restore();
+
+        ctx.save();
+        applyFrameFilter(ctx);
+        ctx.drawImage(frames[i], x, y, singleW, singleH);
+        ctx.restore();
+      }
+
+      drawWatermark(ctx, outW, outH, watermark, watermarkPosition);
+      await drawFullOverlay(ctx, outW, outH, customFrameUrl);
+      return outputCanvas;
+    }
 
     if (layout === 'grid') {
       const cols = Math.ceil(Math.sqrt(count));
